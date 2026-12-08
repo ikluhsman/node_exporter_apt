@@ -2,93 +2,94 @@
 set -euo pipefail
 
 ### CONFIG ###
-EXPORTER_DIR="${EXPORTER_DIR:-/var/lib/prometheus/node-exporter/prom.d}"
 SCRIPT_PATH="/usr/local/bin/node-patch-status.sh"
 SERVICE_PATH="/etc/systemd/system/node-patch-status.service"
 TIMER_PATH="/etc/systemd/system/node-patch-status.timer"
 
-NODE_EXPORTER_USER="${NODE_EXPORTER_USER:-prometheus}"
-NODE_EXPORTER_GROUP="${NODE_EXPORTER_GROUP:-prometheus}"
-
-# Defaults target the Debian/Ubuntu prometheus-node-exporter package.
-# For a custom node_exporter install, set NODE_EXPORTER_BIN (this switches to
-# custom mode) plus whichever of the others differ, e.g.:
-#   NODE_EXPORTER_SERVICE=node_exporter \
-#   NODE_EXPORTER_BIN=/opt/node_exporter/node_exporter \
-#   NODE_EXPORTER_USER=node_exporter NODE_EXPORTER_GROUP=node_exporter \
-#   EXPORTER_DIR=/var/lib/node_exporter/textfile_collector \
-#   bash install.sh
-NODE_EXPORTER_SERVICE="${NODE_EXPORTER_SERVICE:-prometheus-node-exporter}"
+# Default: the Debian/Ubuntu prometheus-node-exporter package. It already reads
+# /var/lib/prometheus/node-exporter (where prometheus-node-exporter-collectors
+# also writes), so the metrics go there and its service is left unchanged.
+#
+# Custom node_exporter install: set NODE_EXPORTER_BIN. The installer then adds
+# --collector.textfile.directory to that service and runs it as its own user:
+#   NODE_EXPORTER_BIN=/opt/node_exporter/node_exporter bash install.sh
 NODE_EXPORTER_BIN="${NODE_EXPORTER_BIN:-}"
-# Custom mode only: flags for the custom ExecStart (the textfile flag is appended)
-NODE_EXPORTER_ARGS="${NODE_EXPORTER_ARGS:---collector.systemd --collector.processes}"
 
-# Add --collector.textfile.directory=$EXPORTER_DIR to the node exporter service
+if [[ -z "$NODE_EXPORTER_BIN" ]]; then
+  NODE_EXPORTER_SERVICE="${NODE_EXPORTER_SERVICE:-prometheus-node-exporter}"
+  EXPORTER_DIR="${EXPORTER_DIR:-/var/lib/prometheus/node-exporter}"
+else
+  NODE_EXPORTER_SERVICE="${NODE_EXPORTER_SERVICE:-node_exporter}"
+  EXPORTER_DIR="${EXPORTER_DIR:-/var/lib/node_exporter/textfile_collector}"
+fi
+
+# Custom mode only
+NODE_EXPORTER_USER="${NODE_EXPORTER_USER:-node_exporter}"
+NODE_EXPORTER_GROUP="${NODE_EXPORTER_GROUP:-node_exporter}"
+# Flags for the custom ExecStart (the textfile flag is appended)
+NODE_EXPORTER_ARGS="${NODE_EXPORTER_ARGS:---collector.systemd --collector.processes}"
+# 0 = leave the custom service's ExecStart alone and add the flag yourself
 ENABLE_TEXTFILE_COLLECTOR="${ENABLE_TEXTFILE_COLLECTOR:-1}"
 
-PKG_BIN="/usr/bin/prometheus-node-exporter"
 PKG_TEXTFILE_DIR="/var/lib/prometheus/node-exporter"
 DROPIN_DIR="/etc/systemd/system/${NODE_EXPORTER_SERVICE}.service.d"
 
 echo "==> Installing Prometheus APT patch exporter"
 
-# Fail before changing anything if the service to patch (step 6) is missing
-if [[ "$ENABLE_TEXTFILE_COLLECTOR" == "1" ]] && ! systemctl cat "$NODE_EXPORTER_SERVICE" &>/dev/null; then
-  echo "ERROR: $NODE_EXPORTER_SERVICE.service not found." >&2
-  echo "       Set NODE_EXPORTER_SERVICE (and NODE_EXPORTER_BIN for a custom install)," >&2
-  echo "       or ENABLE_TEXTFILE_COLLECTOR=0 to skip patching the node exporter service." >&2
-  exit 1
-fi
-
-# Textfile directories the node exporter will read (used in steps 4 and 6)
-TEXTFILE_DIRS="$EXPORTER_DIR"
-if [[ -z "$NODE_EXPORTER_BIN" && "$EXPORTER_DIR" != "$PKG_TEXTFILE_DIR" ]]; then
-  # Passing the flag replaces the package default directory, which
-  # prometheus-node-exporter-collectors writes to, so keep reading it too
-  # when this node exporter version accepts the flag more than once.
-  TEXTFILE_HELP="$("$PKG_BIN" --help 2>&1 | grep -A3 -- '--collector.textfile.directory' || true)"
-  if [[ "$TEXTFILE_HELP" == *repeatable* ]]; then
-    TEXTFILE_DIRS="$PKG_TEXTFILE_DIR $EXPORTER_DIR"
+# Fail before changing anything if the node exporter service is missing
+if ! systemctl cat "$NODE_EXPORTER_SERVICE" &>/dev/null; then
+  if [[ -z "$NODE_EXPORTER_BIN" ]]; then
+    echo "ERROR: $NODE_EXPORTER_SERVICE.service not found. Install the prometheus-node-exporter" >&2
+    echo "       package, or set NODE_EXPORTER_BIN for a custom node_exporter install." >&2
+    exit 1
   elif [[ "$ENABLE_TEXTFILE_COLLECTOR" == "1" ]]; then
-    echo "WARNING: this node exporter reads one textfile directory only;" >&2
-    echo "         $PKG_TEXTFILE_DIR will no longer be collected." >&2
+    echo "ERROR: $NODE_EXPORTER_SERVICE.service not found. Set NODE_EXPORTER_SERVICE to your" >&2
+    echo "       node_exporter unit, or ENABLE_TEXTFILE_COLLECTOR=0 to leave it unchanged." >&2
+    exit 1
   fi
 fi
 
-### 1. Ensure node_exporter user/group exist (create if missing)
-if ! getent group "$NODE_EXPORTER_GROUP" >/dev/null; then
-  echo "==> Creating group '$NODE_EXPORTER_GROUP'"
-  groupadd --system "$NODE_EXPORTER_GROUP"
-fi
-if ! id "$NODE_EXPORTER_USER" &>/dev/null; then
-  echo "==> Creating user '$NODE_EXPORTER_USER'"
-  useradd --system --no-create-home --shell /usr/sbin/nologin \
-    --gid "$NODE_EXPORTER_GROUP" "$NODE_EXPORTER_USER"
+if [[ -z "$NODE_EXPORTER_BIN" && "$EXPORTER_DIR" != "$PKG_TEXTFILE_DIR" ]]; then
+  echo "WARNING: prometheus-node-exporter reads $PKG_TEXTFILE_DIR by default." >&2
+  echo "         Make sure it also reads $EXPORTER_DIR (--collector.textfile.directory)." >&2
 fi
 
-### 1a. Patch the node exporter service to run as this user
-if systemctl cat "$NODE_EXPORTER_SERVICE" &>/dev/null; then
-  echo "==> Configuring $NODE_EXPORTER_SERVICE.service to run as '$NODE_EXPORTER_USER'"
-  mkdir -p "$DROPIN_DIR"
-  cat >"$DROPIN_DIR/user.conf" <<DROPIN
+### 1. Custom mode: node exporter user/group, and run the service as them
+if [[ -n "$NODE_EXPORTER_BIN" ]]; then
+  if ! getent group "$NODE_EXPORTER_GROUP" >/dev/null; then
+    echo "==> Creating group '$NODE_EXPORTER_GROUP'"
+    groupadd --system "$NODE_EXPORTER_GROUP"
+  fi
+  if ! id "$NODE_EXPORTER_USER" &>/dev/null; then
+    echo "==> Creating user '$NODE_EXPORTER_USER'"
+    useradd --system --no-create-home --shell /usr/sbin/nologin \
+      --gid "$NODE_EXPORTER_GROUP" "$NODE_EXPORTER_USER"
+  fi
+
+  if systemctl cat "$NODE_EXPORTER_SERVICE" &>/dev/null; then
+    echo "==> Configuring $NODE_EXPORTER_SERVICE.service to run as '$NODE_EXPORTER_USER'"
+    mkdir -p "$DROPIN_DIR"
+    cat >"$DROPIN_DIR/user.conf" <<DROPIN
 [Service]
 User=$NODE_EXPORTER_USER
 Group=$NODE_EXPORTER_GROUP
 DROPIN
-  systemctl daemon-reload
+    systemctl daemon-reload
+  fi
 fi
 
-### 2. Ensure textfile collector directory exists with correct permissions
+### 2. Textfile directory: owned by root (the check runs as root), readable by
+#      the node exporter. Matches how the package ships its default directory.
 mkdir -p "$EXPORTER_DIR"
-chown "$NODE_EXPORTER_USER:$NODE_EXPORTER_GROUP" "$EXPORTER_DIR"
-chmod 750 "$EXPORTER_DIR"
+chown root:root "$EXPORTER_DIR"
+chmod 755 "$EXPORTER_DIR"
 
 ### 3. Exporter script
 cat >"$SCRIPT_PATH" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUTDIR="${EXPORTER_DIR:-/var/lib/prometheus/node-exporter/prom.d}"
+OUTDIR="${EXPORTER_DIR:-/var/lib/prometheus/node-exporter}"
 OUTFILE="${OUTDIR}/node-patch-status.prom"
 NOW="$(date +%s)"
 
@@ -122,17 +123,15 @@ fi
 REBOOT_REQUIRED=0
 [[ -f /var/run/reboot-required ]] && REBOOT_REQUIRED=1
 
-# Leave out node_reboot_required if another textfile the node exporter reads
-# already has it (prometheus-node-exporter-collectors' apt.prom does): two
-# files exporting it cause a duplicate metric error on every scrape.
+# Leave out node_reboot_required if another textfile in this directory already
+# has it (prometheus-node-exporter-collectors' apt.prom does): two files
+# exporting it cause a duplicate metric error on every scrape.
 EXPORT_REBOOT=1
-for dir in ${TEXTFILE_DIRS:-$OUTDIR}; do
-  for f in "$dir"/*.prom; do
-    [[ "$f" -ef "$OUTFILE" ]] && continue
-    if grep -qs '^node_reboot_required' "$f"; then
-      EXPORT_REBOOT=0
-    fi
-  done
+for f in "$OUTDIR"/*.prom; do
+  [[ "$f" -ef "$OUTFILE" ]] && continue
+  if grep -qs '^node_reboot_required' "$f"; then
+    EXPORT_REBOOT=0
+  fi
 done
 
 cat >"$TMPFILE" <<METRICS
@@ -162,30 +161,30 @@ node_reboot_required $REBOOT_REQUIRED
 METRICS
 fi
 
-chmod 640 "$TMPFILE"
+chmod 644 "$TMPFILE"
 mv -f "$TMPFILE" "$OUTFILE"
 EOF
 
 chmod 755 "$SCRIPT_PATH"
 
 ### 4. systemd service
+#      Runs as root to write to the root-owned textfile directory, but can only
+#      write there: read-only system, no capabilities, no network.
 cat >"$SERVICE_PATH" <<EOF
 [Unit]
 Description=Export APT patch status for Prometheus
-After=network-online.target
 
 [Service]
 Type=oneshot
-User=$NODE_EXPORTER_USER
-Group=$NODE_EXPORTER_GROUP
 Environment=EXPORTER_DIR=$EXPORTER_DIR
-Environment="TEXTFILE_DIRS=$TEXTFILE_DIRS"
 ExecStart=$SCRIPT_PATH
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=$EXPORTER_DIR
+CapabilityBoundingSet=
+PrivateNetwork=true
 EOF
 
 ### 5. Timer
@@ -202,28 +201,15 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-### 6. Point the node exporter's textfile collector at $EXPORTER_DIR
-#    (set ENABLE_TEXTFILE_COLLECTOR=0 to manage the flag yourself)
-if [[ "$ENABLE_TEXTFILE_COLLECTOR" == "1" ]]; then
-  TEXTFILE_FLAGS=""
-  for dir in $TEXTFILE_DIRS; do
-    TEXTFILE_FLAGS+=" --collector.textfile.directory=$dir"
-  done
-
-  if [[ -z "$NODE_EXPORTER_BIN" ]]; then
-    # Package install: keep $ARGS from /etc/default/prometheus-node-exporter
-    EXEC_START="$PKG_BIN \$ARGS$TEXTFILE_FLAGS"
-  else
-    # Custom install: use the custom binary and flags
-    EXEC_START="$NODE_EXPORTER_BIN $NODE_EXPORTER_ARGS$TEXTFILE_FLAGS"
-  fi
-
+### 6. Custom mode: point the node exporter's textfile collector at $EXPORTER_DIR
+#      (the package exporter already reads its default directory)
+if [[ -n "$NODE_EXPORTER_BIN" && "$ENABLE_TEXTFILE_COLLECTOR" == "1" ]]; then
   echo "==> Setting textfile directory on $NODE_EXPORTER_SERVICE.service"
   mkdir -p "$DROPIN_DIR"
   cat >"$DROPIN_DIR/textfile.conf" <<DROPIN
 [Service]
 ExecStart=
-ExecStart=$EXEC_START
+ExecStart=$NODE_EXPORTER_BIN $NODE_EXPORTER_ARGS --collector.textfile.directory=$EXPORTER_DIR
 DROPIN
 
   systemctl daemon-reload
