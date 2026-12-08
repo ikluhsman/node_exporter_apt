@@ -1,14 +1,13 @@
 # node_exporter_apt
 
-This is a Prometheus node_exporter addon that enables three metrics scraped from an apt update simulation command. The installation script should be run as root but the command will run as a normal user with non-root permissions and use the apt simulation to gather statisicts and be non-invasive to your system.
+A Prometheus node exporter add-on that publishes APT patch status (pending updates, security updates, cache age, reboot required) through the textfile collector.
 
-The installation assumes:
+The installer runs as root. The check itself runs every 30 minutes as the node exporter's unprivileged user. It uses `apt-get -s upgrade` (a simulation), so it never changes the system.
 
-- node_exporter is installed via apt and running
-- uses APT simulation, non-root
-- uses systemd timer + hardened service
-- safe to re-run on-the-fly
-- intentionally simple and operationally boring
+- Works with the Debian/Ubuntu `prometheus-node-exporter` package by default
+- Supports a custom node_exporter install through environment variables
+- Uses a systemd timer and a hardened oneshot service
+- Safe to re-run
 
 ## Install
 
@@ -18,48 +17,92 @@ Run as root:
 sudo bash install.sh
 ```
 
-The script will:
+With the defaults, the installer:
 
-- Create the `node_exporter` system user and group if they don't exist
-- If `node_exporter.service` is present, write a systemd drop-in
-  (`/etc/systemd/system/node_exporter.service.d/user.conf`) so node_exporter
-  runs as the `node_exporter` user
-- Create `/var/lib/node_exporter/textfile_collector` and enforce `node_exporter:node_exporter` ownership and `750` permissions on every run
+- Creates the `prometheus` user and group if they don't exist (the package normally creates them)
+- Creates `/var/lib/prometheus/node-exporter/prom.d` and sets it to `prometheus:prometheus`, mode `750`, on every run
+- Installs `/usr/local/bin/node-patch-status.sh` plus `node-patch-status.service` and `node-patch-status.timer`
+- Adds the systemd drop-in `/etc/systemd/system/prometheus-node-exporter.service.d/textfile.conf`, which adds `--collector.textfile.directory` to the exporter's command line, then restarts `prometheus-node-exporter`
+- Starts the timer and runs the first check
 
-To also enable the textfile collector in node_exporter automatically:
+The drop-in keeps any flags set in `ARGS` in `/etc/default/prometheus-node-exporter`.
 
-```
-sudo ENABLE_TEXTFILE_COLLECTOR=1 bash install.sh
-```
+### Textfile directories
 
-This adds `--collector.textfile.directory` to the node_exporter ExecStart via
-`systemctl edit` and restarts the service. If you prefer to do it manually,
-add the following flag to the node_exporter ExecStart:
+Passing `--collector.textfile.directory` replaces the package's default directory, `/var/lib/prometheus/node-exporter`. The `prometheus-node-exporter-collectors` package writes `apt.prom`, `nvme.prom` and others there. If the installed exporter accepts the flag more than once (it does in 1.10), the installer passes both directories so those metrics keep working. On older exporters that accept the flag only once, the installer prints a warning and only `prom.d` is read.
 
-```
---collector.textfile.directory=/var/lib/node_exporter/textfile_collector
-```
+### Custom node_exporter install
 
-Verify metrics are being published:
+Set `NODE_EXPORTER_BIN` to switch to custom mode, and override whatever else differs:
 
 ```
-curl -s http://localhost:9100/metrics | grep node_textfile
-curl -s http://localhost:9100/metrics | grep node_updates
+sudo NODE_EXPORTER_SERVICE=node_exporter \
+     NODE_EXPORTER_BIN=/opt/node_exporter/node_exporter \
+     NODE_EXPORTER_USER=node_exporter NODE_EXPORTER_GROUP=node_exporter \
+     EXPORTER_DIR=/var/lib/node_exporter/textfile_collector \
+     bash install.sh
 ```
 
-Metrics
+In custom mode the drop-in replaces the service's start command with:
 
-node_updates_pending Number of pending APT package updates
-TYPE node_updates_pending gauge
+```
+$NODE_EXPORTER_BIN $NODE_EXPORTER_ARGS --collector.textfile.directory=$EXPORTER_DIR
+```
 
-node_security_updates_pending Number of pending security updates (heuristic)
-TYPE node_security_updates_pending gauge
+Any flags your service already had must be listed in `NODE_EXPORTER_ARGS`.
 
-node_apt_cache_age_seconds Age of the local APT package cache in seconds (-1 if unknown)
-TYPE node_apt_cache_age_seconds gauge
+### Settings
 
-node_patch_check_timestamp Last successful patch check (unix epoch)
-TYPE node_patch_check_timestamp gauge
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXPORTER_DIR` | `/var/lib/prometheus/node-exporter/prom.d` | Directory the metrics file is written to |
+| `NODE_EXPORTER_SERVICE` | `prometheus-node-exporter` | systemd unit that gets the drop-ins |
+| `NODE_EXPORTER_BIN` | *(empty)* | Custom node_exporter binary. Setting it switches to custom mode |
+| `NODE_EXPORTER_ARGS` | `--collector.systemd --collector.processes` | Custom mode only: flags for the new start command |
+| `NODE_EXPORTER_USER` / `NODE_EXPORTER_GROUP` | `prometheus` | User and group for the check and the exporter. Created if missing |
+| `ENABLE_TEXTFILE_COLLECTOR` | `1` | Set to `0` to leave the exporter's start command alone |
 
-node_reboot_required Whether a system reboot is required (1 = yes, 0 = no)
-TYPE node_reboot_required gauge
+The installer also writes a `user.conf` drop-in so the exporter service runs as `NODE_EXPORTER_USER`. It stops before changing anything if `NODE_EXPORTER_SERVICE` doesn't exist, unless `ENABLE_TEXTFILE_COLLECTOR=0`.
+
+To manage the flag yourself, run with `ENABLE_TEXTFILE_COLLECTOR=0` and add this to the exporter's command line:
+
+```
+--collector.textfile.directory=/var/lib/prometheus/node-exporter/prom.d
+```
+
+## Verify
+
+```
+systemctl status node-patch-status.timer
+cat /var/lib/prometheus/node-exporter/prom.d/node-patch-status.prom
+curl -s http://localhost:9100/metrics | grep -E 'node_updates_pending|node_textfile_scrape_error'
+```
+
+`node_textfile_scrape_error` should be `0`.
+
+## Metrics
+
+| Metric | Type | Description |
+|---|---|---|
+| `node_updates_pending` | gauge | Packages `apt-get upgrade` would upgrade now |
+| `node_security_updates_pending` | gauge | Of those, packages whose origin mentions "security" (heuristic) |
+| `node_apt_cache_age_seconds` | gauge | Age of the local APT cache in seconds, `-1` if unknown |
+| `node_patch_check_timestamp` | gauge | Unix time of the last successful check |
+| `node_reboot_required` | gauge | `1` if `/var/run/reboot-required` exists, else `0` |
+
+`node_reboot_required` is left out when another `.prom` file the exporter reads already exports it. Two files exporting the same metric cause a duplicate-metric error on every scrape. The `prometheus-node-exporter-collectors` package's `apt.prom` exports it, with the same meaning.
+
+## Compared with prometheus-node-exporter-collectors
+
+The `prometheus-node-exporter-collectors` package has its own APT collector (`apt_info.py`, every 15 minutes) that writes `apt.prom`:
+
+| This add-on | apt_info.py |
+|---|---|
+| `node_updates_pending` | `apt_upgrades_pending{origin,arch}`, which also counts upgrades held back by phasing or new dependencies. Not exported when nothing is pending |
+| `node_security_updates_pending` | No direct equivalent. Filter `apt_upgrades_pending` on `origin=~".*-security.*"` |
+| `node_apt_cache_age_seconds` | `apt_package_cache_timestamp_seconds` (a timestamp, not an age) |
+| `node_patch_check_timestamp` | No direct equivalent. Use `node_textfile_mtime_seconds{file=~".*apt.prom"}` |
+| `node_reboot_required` | `node_reboot_required` |
+| — | `apt_upgrades_held`, `apt_autoremove_pending` |
+
+This add-on needs nothing but bash and works with a custom node_exporter. apt_info.py needs Python and `python3-apt`, and gives a per-origin breakdown.
