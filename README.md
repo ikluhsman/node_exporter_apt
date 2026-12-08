@@ -80,6 +80,38 @@ curl -s http://localhost:9100/metrics | grep -E 'node_updates_pending|node_textf
 
 `node_textfile_scrape_error` should be `0`.
 
+## Uninstall
+
+These commands use the default settings. For a custom install, set `SVC` and `DIR` to the `NODE_EXPORTER_SERVICE` and `EXPORTER_DIR` you installed with.
+
+```
+SVC=prometheus-node-exporter
+DIR=/var/lib/prometheus/node-exporter/prom.d
+
+# Stop the timer and remove the patch check
+sudo systemctl disable --now node-patch-status.timer
+sudo rm -f /etc/systemd/system/node-patch-status.service \
+           /etc/systemd/system/node-patch-status.timer \
+           /usr/local/bin/node-patch-status.sh
+
+# Remove this add-on's drop-ins from the node exporter service
+sudo rm -f /etc/systemd/system/$SVC.service.d/textfile.conf \
+           /etc/systemd/system/$SVC.service.d/user.conf
+sudo rmdir --ignore-fail-on-non-empty /etc/systemd/system/$SVC.service.d
+sudo systemctl daemon-reload
+sudo systemctl restart $SVC
+
+# Remove the metrics file, then the directory if nothing else is in it
+sudo find $DIR -maxdepth 1 -name '*node-patch-status*' -delete
+sudo rmdir --ignore-fail-on-non-empty $DIR
+```
+
+The commands only remove files the installer created. Other drop-ins on the service and other `.prom` files in `DIR` stay. After the restart, the node exporter goes back to the start command and user in its own unit file. The package exporter reads only `/var/lib/prometheus/node-exporter` again, so the prometheus-node-exporter-collectors metrics keep working.
+
+The installer's user and group stay. Don't remove `prometheus`, because the package owns it. If the installer created a user for a custom install and nothing else uses it, remove it with `sudo userdel node_exporter`, then `sudo groupdel node_exporter` if the group is still there.
+
+To check, `systemctl list-timers node-patch-status.timer` should list no timers, and `curl -s localhost:9100/metrics | grep -c node_updates_pending` should print `0`.
+
 ## Metrics
 
 | Metric | Type | Description |
